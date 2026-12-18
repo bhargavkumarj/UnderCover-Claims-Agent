@@ -1,0 +1,38 @@
+# Runs the offline checks on every push and pull request. The tests use SQLite,
+# in-memory checkpoints and stand-ins for the models, so no secrets are needed.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    name: Python (ruff, pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Format and lint
+        run: |
+          uv run ruff format --check
+          uv run ruff check
+      - name: Tests
+        run: uv run pytest -q -n auto --dist worksteal
+
+  dashboard:
+    name: Dashboard (prettier, eslint, tsc, vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Checks
+        run: npm run check:ts
