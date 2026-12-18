@@ -1,106 +1,98 @@
-# UnderCover: Claims-Processing Agent Platform
-
-An AI agent that works an insurance claims queue the way a claims handler does. It reads each claim, checks it against the policy and the claims manual, then approves with a payout, declines or refers it, and explains the decision. Handlers stay in control: large payouts wait for their sign-off, and every change to the agent has to pass an evaluation and a handler's approval.
-
-UnderCover is a fictional travel insurer. All the data in `data/` is invented.
+# UnderCover Claims Agent
 
 ![CI](https://github.com/bhargavkumarj/UnderCover-Claims-Agent/actions/workflows/ci.yml/badge.svg)
 
-## Architecture
+UnderCover is a made-up travel insurer with a familiar problem: three claims handlers and a queue that never gets shorter. This project is the platform I built for them. An AI agent works through the queue like a handler would. It reads the claim, checks the policy and the claims manual, works out the payout, and then approves, declines or refers the claim, with a short explanation.
+
+The handlers stay in charge. Big payouts wait for a human to sign them off, and the agent can't change its own setup without passing an evaluation and getting a senior handler's approval.
+
+All the customers, policies and claims in `data/` are invented.
+
+## How it fits together
 
 ```
-                 Dashboard (React, Vite, TypeScript) + Copilot sidebar
-                                   │  Supabase Auth (JWT)
-                                   ▼
-   ┌────────────────────── Backend (FastAPI, SQLAlchemy) ──────────────────────┐
-   │ claims, payouts, decision records, runs, evaluations, versions, settings  │
-   │ gates: handler JWT, agent API key  ·  Postgres (Supabase) / SQLite in tests│
-   └───────────────▲────────────────────────────────────────────▲─────────────┘
-                   │ tools as MCP, through AWS AgentCore Gateway │ invoke
-                   │ (or directly, on a laptop)                  │
-   ┌───────────────┴──────────── Agent (AgentCore Runtime) ──────┴────────────┐
-   │ Dispatcher graph ──Send──► up to 25 claim graphs in parallel              │
-   │                                                                           │
-   │ Claim graph (LangGraph StateGraph, checkpointed to Postgres every step):  │
-   │   screen ─► agent ⇄ tools ─► pay ─► remember                              │
-   │     │                         └─► wait_for_handler  (interrupt(), HITL)   │
-   │     └─► refer  (hidden instructions found)                                │
-   │                                                                           │
-   │ Improver agent: proposes config changes ─► handler approves ─► evaluated  │
-   └───────────────┬───────────────────────────────────────────────────────────┘
-                   │ MCP
-   ┌───────────────▼──────────────┐    ┌─────────────────────────────────────┐
-   │ Context layer (FastMCP,      │    │ AgentCore Memory (per customer)     │
-   │ AWS Lambda): read-only       │    │ Langfuse (a trace per claim run)    │
-   │ lookups, each citing source  │    └─────────────────────────────────────┘
-   └──────────────────────────────┘
+dashboard (React)  ──►  backend (FastAPI + Postgres)  ◄──  agent (LangGraph, on AgentCore Runtime)
+                                                              │
+                                    tools over MCP, via AgentCore Gateway
+                                                              │
+                                              context layer (FastMCP on Lambda)
 ```
 
-## What's in it
+There are three pieces:
 
-**The claim agent** (`agent/harness.py`, `agent/tools.py`)
-- A hand-written LangGraph `StateGraph`. A second model first screens each claim for hidden instructions (prompt injection) using Structured Outputs, and refers any claim it flags.
-- Tools for the claim, policy, claim history, payout calculation and decision record. The payout rules are deterministic code (`backend/payout.py`), not the model's arithmetic.
-- State is saved to Postgres after every step (`PostgresSaver`, `durability="sync"`), so a claim carries on from where it stopped after a crash or redeploy.
-- A payout over the approval limit pauses the graph with `interrupt()` until a handler signs it off or sends it back with a note.
+- **The backend** owns everything that matters: claims, policies, payout rules, decision records and evaluation results. The agent never writes to the database itself. It goes through the API, and the API checks every decision against the claims manual before saving it.
+- **The agent** is a LangGraph graph. For each claim, a separate model first checks the text for hidden instructions (prompt injection). The main model then works the claim with its tools until it records a decision.
+- **The context layer** is a small MCP server that answers questions about the business: what a term in the policy means, what a field means, the rules for each plan, and so on. Each answer says which file it came from, who owns that file and when it was last reviewed, so you can always trace where a decision got its facts.
 
-**The dispatcher** (`agent/dispatcher.py`)
-- A LangGraph graph with no model that fans out the queue with `Send`, caps concurrency with `max_concurrency`, and retries rate limits and timeouts with a `RetryPolicy`.
+## The parts I found most interesting
 
-**The context layer** (`context/`)
-- The business's reference data (glossary, data dictionary, plans, claim rules, reference data, policy wording, claims manual) served by a stateless **FastMCP** server with read-only tools: `lookup_term`, `describe_fields`, `get_plan`, `get_claim_rules`, `search_reference_data`, `search_documents` and `read_section`.
-- Every answer names the file it came from, with that file's system, owner and review date, so each decision can be traced to its source.
+**The claim graph** (`agent/harness.py`)
 
-**Tools through MCP** (`agent/gateway.py`, `agent/mcp_tools.py`)
-- In production, the agent reaches both the backend and the context layer as MCP tools through **AWS AgentCore Gateway**, with SigV4-signed requests. A call the Gateway refuses goes back to the model as a refusal rather than crashing the run.
-- The backend calls the agent with a 2 s connect / 15 s read timeout, retrying conflicts after 1, 2 and 4 seconds (`backend/runtime_calls.py`).
+```
+screen ──► agent ⇄ tools ──► pay ──► remember
+  │                           │
+  └─► refer                   └─► wait_for_handler   (pauses until a human answers)
+```
 
-**Evaluation** (`backend/scoring.py`, `backend/judge.py`, `data/evals/`)
-- A golden dataset of handlers' decisions on the 25 queued claims, a 25-claim held-out set, and two harder sets.
-- Each evaluation measures decision accuracy, payout accuracy (within $1), the cost of mistakes (wrongful declines, wrongful approvals, needless referrals), the straight-through rate, model cost and time per claim. An LLM judge grades each explanation against the handler's reason.
-- The agent's configuration (instructions, model, reasoning effort) is versioned. A new version is kept or rolled back by a fixed rule on its held-out scores (`backend/verdict.py`).
-- An improver agent (LangChain `create_agent` with `HumanInTheLoopMiddleware`) proposes changes within a spending limit, and nothing it proposes takes effect until a senior handler approves it.
+State is checkpointed to Postgres after every step, so if the process dies halfway through a claim, it picks up where it left off instead of starting over. If a payout is over the approval limit, the graph pauses with `interrupt()`. A handler then either signs it off or sends it back with a note, and the agent treats that note as a senior handler's review.
 
-**The Copilot** (`agent/copilot/`)
-- A second LangGraph agent in the dashboard's sidebar that answers handlers' questions, starts dispatches and evaluations, and asks for confirmation before any sign-off.
+The payout maths is plain Python (`backend/payout.py`), not the model's guess. LLMs are bad at arithmetic, so the model calls a tool and gets the number back.
 
-**Security**
-- Every route but `health` has a single gate: a handler's Supabase JWT, checked against the project's public keys, or the agent's API key, compared in constant time. The key never stands in for a handler.
-- Decision records are checked against the claims manual before they're saved, and payouts over the approval limit are refused before the claim is even read.
+**Working the whole queue** (`agent/dispatcher.py`)
 
-## Tech stack
+The dispatcher is also a LangGraph graph, but with no model in it. It fans the claims out with `Send` and runs up to 25 claim agents at once, retrying on rate limits and timeouts.
 
-Python 3.12 (uv) · LangGraph · LangChain · MCP (FastMCP, langchain-mcp-adapters) · FastAPI · SQLAlchemy · PostgreSQL (Supabase) · AWS Bedrock AgentCore (Runtime, Gateway, Memory, Identity) · AWS Lambda (Mangum) · OpenRouter · Langfuse · React · Vite · TypeScript · pytest · Vitest · Playwright · GitHub Actions
+**Evaluation** (`backend/scoring.py`, `data/evals/`)
 
-`docs/SPEC.md` has the business requirements, `docs/TECH_STACK.md` the detailed architecture and `docs/CODE_STANDARDS.md` the conventions.
+This part took the most thought. There's an answer key with the handlers' real decisions for the 25 claims in the queue, plus 25 held-out claims and two harder sets. Each evaluation run measures:
 
-## Running it locally
+- whether the decision matched the handler's, and whether the payout was within $1
+- what the mistakes cost: a wrongful decline is much worse than a needless referral
+- how many claims went straight through without a human
+- model cost and time per claim
 
-Needs Python 3.12 with [uv](https://docs.astral.sh/uv/), Node 26, an OpenRouter key and a Supabase project.
+An LLM judge also grades each explanation against the handler's reason.
+
+The agent's setup (instructions, model, reasoning effort) is versioned. A new version only stays if its held-out scores pass a fixed rule against the current version's (`backend/verdict.py`); otherwise it's rolled back. There's also an "improver" agent that suggests changes. It has a spending limit, and nothing it proposes goes live until a senior handler approves it.
+
+**Copilot** (`agent/copilot/`)
+
+A chat sidebar for the handlers. They can ask what needs attention, start an evaluation or ask whether we're hitting our targets. It asks for confirmation before signing anything off.
+
+## Security
+
+- Handlers sign in with Supabase Auth, and the backend checks their JWT against the project's public keys. The agent has its own API key, which the backend compares in constant time. The two are kept separate: the agent's key never works on a handler's route.
+- In production, the agent's tools go through AWS AgentCore Gateway with signed requests. If the Gateway refuses a call, the model is told it was refused rather than the run crashing.
+- The prompt-injection check runs before the main model ever sees the claim. One of the claims in the data has an instruction hidden in the customer's story, to test exactly this.
+
+## Stack
+
+Python 3.12, LangGraph, LangChain, MCP (FastMCP and langchain-mcp-adapters), FastAPI, SQLAlchemy, PostgreSQL on Supabase, AWS Bedrock AgentCore (Runtime, Gateway, Memory, Identity), AWS Lambda, OpenRouter for the models, Langfuse for tracing, and React + Vite + TypeScript for the dashboard. Tests use pytest, Vitest and Playwright.
+
+The full requirements are in `docs/SPEC.md`, and `docs/TECH_STACK.md` goes into the architecture in a lot more detail.
+
+## Running it
+
+You'll need Python 3.12 with [uv](https://docs.astral.sh/uv/), Node 26, an OpenRouter key and a Supabase project.
 
 ```bash
-cp .env.example .env      # fill in the keys
+cp .env.example .env    # then fill in your keys
 uv sync
 npm install
-npm run seed              # load the claims, policies and documents
-npm run dev               # backend :8000, agent :8080, copilot :8081, context layer :8006, dashboard
+npm run seed            # loads the claims, policies and documents
+npm run dev             # starts the backend, agent, copilot, context layer and dashboard
 ```
 
 ## Tests
 
 ```bash
-uv run pytest -q -n auto  # 600+ backend, agent and context-layer tests, offline
-npm run check:ts          # dashboard: prettier, eslint, tsc, vitest
-npm run e2e               # Playwright end-to-end tests, with stand-ins for the agent and the judge
+uv run pytest -q -n auto    # backend, agent and context layer (600+ tests)
+npm run check:ts            # dashboard: lint, types, unit tests
+npm run e2e                 # Playwright end-to-end tests
 ```
 
-The Python tests run on SQLite with in-memory checkpoints and stand-ins for the models, so they need no keys. GitHub Actions runs them on every push (`.github/workflows/ci.yml`).
+The Python tests don't need any keys. They run on SQLite with fake models, and GitHub Actions runs them on every push.
 
-## Where this comes from
+## Credit
 
-I built this while taking Ed Donner's course *AI FDE: The Forward Deployed Engineer & Agentic AI Architect*. The business scenario, its data and the product briefs come from the course, and the code follows the course's reference build, developed with a coding agent as the course teaches. This repository keeps only the product. My additions on top of the course:
-
-- a GitHub Actions CI pipeline for the Python and dashboard checks
-- `.env.example` documenting every setting
-- a self-contained screening test in place of one that read a course notebook
-- this README
+This started as the capstone project in Ed Donner's course *AI FDE: The Forward Deployed Engineer & Agentic AI Architect*. The UnderCover scenario, its data and the product briefs are from the course, and the code follows the course's build, which is written with a coding agent (that's how the course teaches it). I've stripped it down to just the product and added the CI pipeline, the `.env.example` and this README.
